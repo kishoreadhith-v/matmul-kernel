@@ -8,6 +8,7 @@ KERNEL ?= all
 SIZE   ?= 1024
 REPS   ?= 50
 CSV    ?= results/bench.csv
+SUMMARY ?= results/summary.csv
 SIZES ?= 128,256,512,1024
 SHAPE ?= 128,256,64
 ALPHA ?= 1.0
@@ -43,9 +44,10 @@ test: build
 	./$(BUILD_DIR)/matmul --kernel $(KERNEL) --test-suite
 
 csv: build
-	mkdir -p $(dir $(CSV))
+	mkdir -p $(dir $(CSV)) $(dir $(SUMMARY))
 	./$(BUILD_DIR)/matmul --kernel $(KERNEL) --sizes $(SIZES) \
-	  --reps $(REPS) --alpha $(ALPHA) --beta $(BETA) --csv $(CSV)
+	  --reps $(REPS) --alpha $(ALPHA) --beta $(BETA) \
+	  --csv $(CSV) --summary $(SUMMARY)
 
 list: build
 	./$(BUILD_DIR)/matmul --list-kernels

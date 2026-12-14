@@ -2,10 +2,12 @@
 #include "harness.cuh"
 #include "kernel.cuh"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -40,11 +42,113 @@ static bool parse_sizes(const std::string& text, std::vector<int>& out) {
 
 void launch_cublas(const GemmProblem&, cudaStream_t);
 void launch_naive(const GemmProblem&, cudaStream_t);
+void launch_coalesced(const GemmProblem&, cudaStream_t);
+void launch_smem_blocking(const GemmProblem&, cudaStream_t);
 
 static const KernelVariant kKernels[] = {
     {"cublas", "cuBLAS SGEMM", launch_cublas, Metric::Gflops},
     {"naive", "block=32x32", launch_naive, Metric::Gflops},
+    {"coalesced", "block=32x32", launch_coalesced, Metric::Gflops},
+    {"smem_blocking", "block=32x32", launch_smem_blocking, Metric::Gflops},
 };
+
+static constexpr int kKernelCount =
+    static_cast<int>(sizeof(kKernels) / sizeof(kKernels[0]));
+
+static int kernel_index(const KernelVariant* kernel) {
+  for (int i = 0; i < kKernelCount; ++i) {
+    if (&kKernels[i] == kernel) return i;
+  }
+  return -1;
+}
+
+struct RunRecord {
+  const KernelVariant* kernel;
+  int index;
+  int M, N, K;
+  bool verified;
+  BenchResult result;
+};
+
+// One row per kernel, measured on the largest shape of this invocation, with
+// cuBLAS as the denominator. Built to drop straight into a results table.
+static void write_summary(const std::string& path,
+                          const std::vector<RunRecord>& runs) {
+  if (runs.empty()) return;
+
+  long long largest = -1;
+  for (const RunRecord& run : runs) {
+    largest = std::max(largest,
+                       static_cast<long long>(run.M) * run.N * run.K);
+  }
+
+  std::vector<const RunRecord*> rows;
+  for (const RunRecord& run : runs) {
+    if (static_cast<long long>(run.M) * run.N * run.K == largest) {
+      rows.push_back(&run);
+    }
+  }
+
+  const RunRecord* baseline = nullptr;
+  for (const RunRecord* row : rows) {
+    if (std::string(row->kernel->name) == "cublas") {
+      baseline = row;
+      break;
+    }
+  }
+
+  // Custom kernels in registry order, then cuBLAS last because it is the
+  // reference rather than a rung on the ladder.
+  std::stable_sort(rows.begin(), rows.end(),
+                   [](const RunRecord* a, const RunRecord* b) {
+                     const bool a_ref = std::string(a->kernel->name) == "cublas";
+                     const bool b_ref = std::string(b->kernel->name) == "cublas";
+                     if (a_ref != b_ref) return !a_ref;
+                     return a->index < b->index;
+                   });
+
+  const std::filesystem::path fs_path(path);
+  if (fs_path.has_parent_path()) {
+    std::filesystem::create_directories(fs_path.parent_path());
+  }
+
+  std::ofstream out(fs_path, std::ios::out | std::ios::trunc);
+  if (!out) {
+    std::cerr << "cannot open " << path << "\n";
+    return;
+  }
+
+  out << "schema_version,index,kernel,config,gflops,"
+         "relative_to_cublas_pct,passed\n";
+
+  const double base_gflops =
+      (baseline != nullptr && baseline->kernel->metric == Metric::Gflops)
+          ? baseline->result.value
+          : 0.0;
+
+  for (const RunRecord* row : rows) {
+    const BenchResult& r = row->result;
+    out << "1," << row->index << "," << row->kernel->name << ","
+        << row->kernel->config << "," << std::fixed << std::setprecision(1) << r.value
+        << ",";
+
+    if (base_gflops > 0.0 && row->kernel->metric == Metric::Gflops) {
+      out << std::fixed << std::setprecision(1)
+          << (100.0 * r.value / base_gflops);
+    }
+    out << "," << (row->verified ? (r.passed ? "true" : "false") : "unknown")
+        << "\n";
+  }
+  out.flush();
+
+  if (baseline == nullptr) {
+    std::cerr << "note: summary has no cuBLAS row; "
+                 "relative_to_cublas_pct is empty\n";
+  }
+
+  std::cout << "summary: " << path << " (" << rows.front()->M << "x"
+            << rows.front()->N << "x" << rows.front()->K << ")\n";
+}
 
 static void print_usage(const char* argv0) {
   std::cout
@@ -61,7 +165,8 @@ static void print_usage(const char* argv0) {
       << "  --beta <f>          default: 0.0\n"
       << "  --verify-only       verify but do not time\n"
       << "  --test-suite        verify every kernel on the built-in shapes\n"
-      << "  --csv <path>        append benchmark rows\n"
+      << "  --csv <path>        write benchmark rows (truncates)\n"
+      << "  --summary <path>    per-kernel GFLOPs table on the largest shape\n"
       << "  --no-verify         skip the cuBLAS reference\n"
       << "  --help\n";
 }
@@ -85,6 +190,7 @@ int main(int argc, char** argv) {
   int seed = 0;
   bool verify = true;
   std::string csv_path;
+  std::string summary_path;
   bool verify_only = false;
   bool test_suite = false;
   bool size_set = false;
@@ -154,6 +260,8 @@ int main(int argc, char** argv) {
       seed = std::stoi(value("--seed"));
     } else if (arg == "--csv") {
       csv_path = value("--csv");
+    } else if (arg == "--summary") {
+      summary_path = value("--summary");
     } else if (arg == "--no-verify") {
       verify = false;
     } else {
@@ -231,8 +339,24 @@ int main(int argc, char** argv) {
     shapes.push_back({size, size, size});
   }
 
-  if (!csv_path.empty() && (verify_only || test_suite)) {
+  const bool timing = !(verify_only || test_suite);
+
+  if (!csv_path.empty() && !timing) {
     std::cerr << "note: --csv is ignored for verification-only runs\n";
+  }
+  if (!summary_path.empty() && !timing) {
+    std::cerr << "note: --summary is ignored for verification-only runs\n";
+  }
+
+  // Put the summary beside the CSV so one benchmark command writes both.
+  if (summary_path.empty() && timing && !csv_path.empty()) {
+    summary_path =
+        (std::filesystem::path(csv_path).parent_path() / "summary.csv")
+            .string();
+  }
+  if (!summary_path.empty() && summary_path == csv_path) {
+    std::cerr << "--csv and --summary must be different paths\n";
+    return 1;
   }
 
   std::ofstream csv;
@@ -244,24 +368,18 @@ int main(int argc, char** argv) {
       std::filesystem::create_directories(path.parent_path());
     }
 
-    const bool need_header = !std::filesystem::exists(path) ||
-                             std::filesystem::file_size(path) == 0;
-
-    csv.open(path, std::ios::out | std::ios::app);
+    csv.open(path, std::ios::out | std::ios::trunc);
     if (!csv) {
       std::cerr << "cannot open " << csv_path << "\n";
       return 1;
     }
 
-    if (need_header) {
-      csv << "schema_version,kernel,config,M,N,K,alpha,beta,warmup,reps,"
-             "min_ms,median_ms,mean_ms,std_ms,metric,value,"
-             "max_abs_err,max_rel_err,passed\n";
-    }
+    csv << "schema_version,kernel,config,M,N,K,alpha,beta,warmup,reps,"
+            "min_ms,median_ms,mean_ms,std_ms,metric,value,"
+            "max_abs_err,max_rel_err,passed\n";
+
     csv_out = &csv;
   }
-
-  const bool timing = !(verify_only || test_suite);
 
   auto run = [&](const KernelVariant& kernel, int M, int N, int K, float a,
                  float b) {
@@ -277,12 +395,18 @@ int main(int argc, char** argv) {
   };
 
   bool all_passed = true;
+  std::vector<RunRecord> runs;
+  if (timing) runs.reserve(shapes.size() * selected.size());
 
   for (const Shape& shape : shapes) {
     for (const KernelVariant* kernel : selected) {
       const BenchResult result =
           run(*kernel, shape.M, shape.N, shape.K, alpha, beta);
       all_passed = all_passed && result.passed;
+      if (timing) {
+        runs.push_back({kernel, kernel_index(kernel), shape.M, shape.N,
+                        shape.K, verify, result});
+      }
     }
   }
 
@@ -293,6 +417,10 @@ int main(int argc, char** argv) {
       const BenchResult result = run(*kernel, 1000, 999, 1001, 1.0f, 0.0f);
       all_passed = all_passed && result.passed;
     }
+  }
+
+  if (timing && !summary_path.empty()) {
+    write_summary(summary_path, runs);
   }
 
   if (test_suite) {

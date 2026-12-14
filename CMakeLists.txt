@@ -19,6 +19,8 @@ add_executable(matmul
   src/harness.cu
   src/kernels/00_cublas.cu
   src/kernels/01_naive.cu
+  src/kernels/02_coalsced.cu
+  src/kernels/03_smem_blocking.cu
 )
 
 target_include_directories(matmul PRIVATE include src)

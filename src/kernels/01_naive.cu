@@ -19,7 +19,7 @@ __global__ void sgemm_naive(int M, int N, int K, float alpha,
 }
 
 void launch_naive(const GemmProblem& p, cudaStream_t stream) {
-  dim3 block(32, 32);
+  dim3 block(32, 32, 1);
   dim3 grid(div_ceil(p.M, 32), div_ceil(p.N, 32));
 
   sgemm_naive<<<grid, block, 0, stream>>>(
